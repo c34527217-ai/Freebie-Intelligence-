@@ -34,6 +34,14 @@
 请帮我部署「羊毛情报局」（Freebie Intelligence），仓库地址是 https://github.com/c34527217-ai/Freebie-Intelligence-：把仓库全部文件放到 Muse 工作区的 Space 目录（例如 ~/workspace/ts-spaces/yang-mao-qing-bao-ju/，目录名和 space.json 里的 slug 保持一致），在 Muse 中构建这个 Space，运行时会自动安装依赖、按 drizzle/ 里的迁移文件创建空数据库并托管页面和接口，部署好后告诉我打开页面，在「搜索服务」里选 Keenable 或 Exa 并填我自己的 key（没有 key 先用内置搜索），再加两个每天的定时任务（早上 08:00 跑 refreshDeals 搜一轮，08:15 跑 resolveOfficialLinks 核实官方入口），注意不要把任何真实 API key 写进代码或提交到 Git，部署完成后把访问链接发我并简单说一下怎么用。
 ```
 
+### 部署到其他 agent（非 Muse）
+
+如果你用的不是 Muse，把下面这段话发给你的 AI 助手，它会直接部署这个仓库的代码（按 DEPLOYMENT.md 的自托管适配清单把依赖 Muse 运行时的部分换成它自己的实现）：
+
+```text
+请帮我一键部署「羊毛情报局」（Freebie Intelligence），仓库地址是 https://github.com/c34527217-ai/Freebie-Intelligence-：直接部署这个仓库的代码，不要重新做一个，仓库是按 Muse Space 运行时写的、不能直接跑在你这里，按仓库里 DEPLOYMENT.md 的自托管适配清单把依赖 Muse 运行时的部分换成你自己的实现（数据库用 SQLite/Drizzle、搜索用 Keenable/Exa 或你的内置搜索、提取用你支持结构化输出的模型接口、登录鉴权用你自己的、前端构建后托管为静态资源、后端 actions 做成 POST 接口），部署好后告诉我打开页面，在「搜索服务」里选 Keenable 或 Exa 并填我自己的 key（没有 key 先用内置搜索），再加两个每天的定时任务（早上 08:00 跑 refreshDeals 搜一轮，08:15 跑 resolveOfficialLinks 核实官方入口），注意不要把任何真实 API key 写进代码或提交到 Git，部署完成后把访问链接发我并简单说一下怎么用。
+```
+
 ## 功能
 
 - **7 个专区**：今日新增、重磅福利、即将过期、永久免费、已领取、我的收藏、已归档，悬浮毛玻璃栏吸顶切换。
