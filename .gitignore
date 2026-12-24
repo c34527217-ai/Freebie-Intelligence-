@@ -1,0 +1,37 @@
+# dependencies
+node_modules/
+.bun-cache/
+
+# environment & secrets — never commit real keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# databases (contain your saved search key and personal records)
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-shm
+*.sqlite-wal
+blobs/
+
+# build outputs
+dist/
+client/dist/
+server/dist/
+.space-build/
+*.tsbuildinfo
+.tsbuildinfo*
+
+# logs & runtime junk
+*.log
+logs/
+audits/
+.harness/
+.DS_Store
