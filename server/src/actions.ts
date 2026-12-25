@@ -517,7 +517,7 @@ const EXTRACT_RULES = `你是「羊毛情报局」的情报员，为中国用户
 4. 永久免费/长期免费档 is_permanent=true 且 deadline_iso=null；限时活动 is_permanent=false。
 5. 过滤掉：钓鱼/仿冒域名、需要代付或买号的、利用 bug/价格错误可能封号的、纯广告软文没有具体权益的、只有折扣没有免费权益的（隐藏优惠/前瞻兑换码类除外，须有具体兑换码或免费权益）、面向企业且个人明显无法领取的。
 6. 同一福利在多个结果出现时只输出一条，优先官方来源。
-7. name 写产品名+活动名（如「腾讯云 TokenHub 新人体验包」），benefit 一句话写清免费拿到什么、多少额度/多久。conditions 写领取门槛（如「腾讯云实名认证，每模型限领一次」），没写填 null。
+7. name 写产品名+活动名（如「腾讯云 TokenHub 新人体验包」），benefit 一句话写清免费拿到什么、多少额度/多久。同一产品的名称写法保持一致，优先官方英文名+活动名，不要同一产品中英混写（如甲骨文云统一写 Oracle Cloud），否则系统会把同一福利误判成多条。conditions 写领取门槛（如「腾讯云实名认证，每模型限领一次」），没写填 null。
 8. 分类 category 九选一：ai_member=AI会员免费领取，api_token=免费API和Token，server_cloud=免费服务器/云电脑，domain_hosting=免费域名/网站托管，software_license=正版软件永久授权，platform_member=各大平台会员限免，game=Steam/Epic等免费游戏，hidden_deal=隐藏优惠及普通兑换码（不含游戏前瞻兑换码），preview_code=游戏版本前瞻直播兑换码（原神/星穹铁道/绝区零/鸣潮/崩坏3等前瞻直播放的码归此类，不要归 hidden_deal 或 game）。
 9. 等级 grade：S=高价值会员、永久授权、大额算力、免费服务器；A=高价值限免、付费软件、长期免费资源、游戏版本前瞻直播兑换码（原神/星穹铁道/绝区零/鸣潮/崩坏3等，时效短但价值高）；B=普通会员试用、小额积分、普通游戏礼包；C=价值较低或门槛较高。
 10. region_limit 写地区限制（如「仅限中国大陆」「需海外账号」），原文没提填 null，不要因为是海外产品就推测。
@@ -755,8 +755,22 @@ function stripTrackingParams(url: string): string {
   }
 }
 
+const NAME_ALIASES: [string, string][] = [
+  ["甲骨文云", "oraclecloud"],
+  ["甲骨文", "oracle"],
+];
+
+function applyNameAliases(text: string): string {
+  let out = text;
+  for (const [from, to] of NAME_ALIASES) out = out.split(from).join(to);
+  return out;
+}
+
 function normalizeName(name: string): string {
-  return name.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, "");
+  return applyNameAliases(name.toLowerCase()).replace(
+    /[^a-z0-9\u4e00-\u9fff]+/g,
+    "",
+  );
 }
 
 function bigramSet(text: string): Set<string> {
@@ -766,16 +780,324 @@ function bigramSet(text: string): Set<string> {
   return set;
 }
 
-function nameSimilarity(a: string, b: string): number {
-  const na = normalizeName(a);
-  const nb = normalizeName(b);
-  if (!na || !nb) return 0;
-  if (na === nb) return 1;
-  const sa = bigramSet(na);
-  const sb = bigramSet(nb);
+// ---- Duplicate detection ----
+// The same offer reaches the extractor from many sources and parallel
+// chunks, reworded each time ("Oracle Cloud Free Tier 免费套餐" vs
+// "甲骨文云 Oracle 免费2核12G实例"), sometimes classified into different
+// categories, sometimes with a wrong or locale-variant claim link. Exact
+// dedupe keys and a single similarity threshold let those copies pile up
+// (229 cards held ~115 distinct offers). isDuplicateDeal combines the
+// identity signals instead: shared redemption codes, the same official
+// claim page, shared brand tokens, and name/benefit similarity — with
+// guards so distinct sub-offers on one platform hub （支付宝 AI 福利社的
+// 智谱 / Tripo / 蚂蚁 MaaS) or distinct codes on one redemption page
+// （绝区零 RETURN2ZZZ vs ZZZ34SUNBRINGER) never merge.
+
+interface DealIdentity {
+  name: string;
+  benefit: string;
+  category: string;
+  claimUrl: string | null;
+}
+
+interface DealFeatures {
+  identity: DealIdentity;
+  normName: string;
+  nameBigrams: Set<string>;
+  fullBigrams: Set<string>;
+  codes: Set<string>;
+  brands: Set<string>;
+  amounts: Set<number>;
+  claimKey: string | null;
+}
+
+const GENERIC_BRAND_WORDS = new Set([
+  "free", "pro", "plus", "premium", "token", "tokens", "cloud", "api",
+  "ai", "the", "for", "new", "beta", "tier", "plan", "app", "web",
+  "online", "trial", "member", "membership", "vip", "max", "mini",
+  "flash", "lite", "ultra", "code", "gift", "redeem", "official",
+  "version", "ver", "month", "months", "day", "days", "year", "credit",
+  "credits", "server", "hosting", "domain", "software", "license",
+  "game", "games", "always", "drops", "twitch", "discord", "starter",
+  "pack", "character", "steam", "epic", "store", "labs", "studio",
+  "program", "developer", "windows", "mac", "ios", "android", "key",
+]);
+
+// Offer-description words that carry no identity: stripping them from a
+// name remainder tells whether the remainder names a distinct sub-offer
+// （智谱 / 混元） or just describes the same free tier again （免费套餐）.
+const GENERIC_NAME_WORDS = [
+  "云服务器", "兑换码", "体验包", "试用卡", "新用户", "小程序", "云开发",
+  "资源包", "入门包", "商业版", "福利社", "服务器", "免费", "限时",
+  "限免", "每日", "每月", "模型", "套餐", "永久", "实例", "体验",
+  "试用", "新人", "新客", "领取", "活动", "会员", "积分", "额度",
+  "软件", "工具", "付费", "终身", "授权", "版本", "计划", "官方",
+  "注册", "开通", "赠送", "嘉年华", "圣诞", "限量", "专享", "专属",
+  "福利", "成长", "开发", "平台", "推理", "实名", "最高", "覆盖",
+  "调用", "登录", "任务", "奖励", "兑换", "通用", "常规", "有效",
+  "最新", "可用", "合集", "前瞻", "直播", "游戏", "角色", "大赠送",
+  "个月", "月份", "小时", "分钟", "美元", "日元", "港币",
+  // Server-spec and cloud-region details describe a copy, not a
+  // distinct offer （大阪 2核12G 实例 = the same free tier).
+  "内存", "硬盘", "带宽", "流量", "大阪", "东京", "新加坡", "香港",
+  "首尔", "孟买", "悉尼", "法兰克福", "伦敦", "巴黎", "美西", "美东",
+  "硅谷", "弗吉尼亚", "凤凰城", "圣保罗", "多伦多", "核",
+];
+
+const CLAIM_URL_LOCALES = new Set([
+  "en", "zh", "zh-cn", "zh-tw", "zh_cn", "cn", "tw", "hk", "fr", "ja",
+  "ko", "de", "es", "pt", "ru", "ca-en", "en-us", "us", "uk", "au",
+  "in", "sg",
+]);
+
+function normalizeClaimKey(url: string | null): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (!host) return null;
+    const segments = parsed.pathname
+      .split("/")
+      .filter((seg) => seg && !CLAIM_URL_LOCALES.has(seg.toLowerCase()));
+    const params: string[] = [];
+    parsed.searchParams.forEach((value, key) => {
+      if (
+        !key.startsWith("utm_") &&
+        !["ref", "affiliate", "entry", "xsec_token", "code"].includes(key)
+      ) {
+        params.push(`${key}=${value}`);
+      }
+    });
+    params.sort();
+    return `${host}/${segments.join("/")}${params.length ? `?${params.join("&")}` : ""}`;
+  } catch {
+    return null;
+  }
+}
+
+function extractRedeemCodes(identity: DealIdentity): Set<string> {
+  const codes = new Set<string>();
+  if (identity.category !== "preview_code" && identity.category !== "hidden_deal") {
+    return codes;
+  }
+  // Codes named after 兑换码 in the benefit, including 、-separated lists.
+  for (const match of identity.benefit.matchAll(
+    /兑换码\s*[:：]?\s*([A-Za-z0-9]{4,}(?:\s*[、,，]\s*[A-Za-z0-9]{4,})*)/g,
+  )) {
+    const list = match[1];
+    if (!list) continue;
+    for (const token of list.split(/[、,，]\s*/)) {
+      if (token) codes.add(token.toUpperCase());
+    }
+  }
+  // Codes carried in the name itself (RETURN2ZZZ, WUTHERINGGIFT,
+  // TsaritsasCallToArms). Reward amounts like x10000 stay out: a code
+  // needs at least three letters, or be a long all-letter token.
+  for (const token of identity.name.matchAll(/[A-Za-z0-9]{5,}/g)) {
+    const text = token[0];
+    const letters = (text.match(/[A-Za-z]/g) ?? []).length;
+    const digits = (text.match(/[0-9]/g) ?? []).length;
+    if ((digits > 0 && letters >= 3) || (digits === 0 && letters >= 8)) {
+      codes.add(text.toUpperCase());
+    }
+  }
+  return codes;
+}
+
+function brandTokens(name: string): Set<string> {
+  const brands = new Set<string>();
+  for (const match of applyNameAliases(name.toLowerCase()).matchAll(
+    /[a-z][a-z0-9]+/g,
+  )) {
+    const token = match[0];
+    // Tokens carrying digits are model/version names (hy4, qwen4), not
+    // brand identity; "dl" (dl.new) is the one two-letter brand.
+    if (GENERIC_BRAND_WORDS.has(token)) continue;
+    if (/[0-9]/.test(token)) continue;
+    brands.add(token);
+  }
+  return brands;
+}
+
+function dealFeatures(identity: DealIdentity): DealFeatures {
+  const normName = normalizeName(identity.name);
+  const amounts = new Set<number>();
+  for (const match of identity.name.matchAll(/\d+/g)) {
+    const value = Number(match[0]);
+    if (value >= 50) amounts.add(value);
+  }
+  return {
+    identity,
+    normName,
+    nameBigrams: bigramSet(normName),
+    fullBigrams: bigramSet(normalizeName(`${identity.name} ${identity.benefit}`)),
+    codes: extractRedeemCodes(identity),
+    brands: brandTokens(identity.name),
+    amounts,
+    claimKey: normalizeClaimKey(identity.claimUrl),
+  };
+}
+
+function jaccard(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
   let common = 0;
-  for (const g of sa) if (sb.has(g)) common += 1;
-  return common / (sa.size + sb.size - common);
+  for (const item of a) if (b.has(item)) common += 1;
+  return common / (a.size + b.size - common);
+}
+
+function intersects<T>(a: Set<T>, b: Set<T>): boolean {
+  for (const item of a) if (b.has(item)) return true;
+  return false;
+}
+
+function distinctiveRemainder(
+  remainder: string,
+  brands: Set<string> = new Set(),
+): string {
+  let out = remainder.replace(/[0-9]+/g, "");
+  for (const word of GENERIC_NAME_WORDS) out = out.split(word).join("");
+  // The shared brand itself reappearing in a remainder
+  // ("oraclecloud|oracle免费…") is not a distinct sub-offer.
+  for (const brand of brands) out = out.split(brand).join("");
+  // Generic latin words appear concatenated in normalized names
+  // ("alwaysfree", "freetier"), so strip them as substrings, longest
+  // first.
+  for (const word of [...GENERIC_BRAND_WORDS].sort(
+    (a, b) => b.length - a.length,
+  )) {
+    out = out.split(word).join("");
+  }
+  return out;
+}
+
+function isDuplicateDeal(a: DealFeatures, b: DealFeatures): boolean {
+  // Redemption-code cards: sharing a code is the same card; disjoint
+  // codes are different offers even on the same redemption page.
+  if (a.codes.size > 0 && b.codes.size > 0) {
+    return intersects(a.codes, b.codes);
+  }
+  const nameSim =
+    a.normName && a.normName === b.normName
+      ? 1
+      : jaccard(a.nameBigrams, b.nameBigrams);
+  const fullSim = jaccard(a.fullBigrams, b.fullBigrams);
+  const shorter = Math.min(a.normName.length, b.normName.length);
+  const contained =
+    shorter >= 6 &&
+    (a.normName.includes(b.normName) || b.normName.includes(a.normName));
+  const sameClaim = a.claimKey != null && a.claimKey === b.claimKey;
+  // A Steam/Epic product page is one specific game, however the card
+  // names it （战舰世界入门包 = World of Warships Starter Pack).
+  if (
+    sameClaim &&
+    a.claimKey != null &&
+    /^(store\.steampowered\.com\/app\/|store\.epicgames\.com\/)/.test(a.claimKey)
+  ) {
+    return true;
+  }
+  const sharedBrand = intersects(a.brands, b.brands);
+  if (a.brands.size > 0 && b.brands.size > 0 && !sharedBrand) return false;
+  if (
+    a.amounts.size > 0 &&
+    b.amounts.size > 0 &&
+    !intersects(a.amounts, b.amounts)
+  ) {
+    return false;
+  }
+  // Same platform prefix, different sub-offer remainder （支付宝AI福利社
+  // 智谱… vs 支付宝AI福利社 Tripo…; TokenHub 新人体验包 vs 混元3D…):
+  // distinct offers sharing a hub, not duplicates. Remainders that only
+  // re-describe the offer （免费套餐 vs Always Free 云服务器） don't block.
+  if (!contained) {
+    let prefix = 0;
+    while (
+      prefix < a.normName.length &&
+      prefix < b.normName.length &&
+      a.normName[prefix] === b.normName[prefix]
+    ) {
+      prefix += 1;
+    }
+    if (prefix >= 6) {
+      const restA = a.normName.slice(prefix);
+      const restB = b.normName.slice(prefix);
+      const brands = new Set([...a.brands, ...b.brands]);
+      if (
+        restA.length >= 4 &&
+        restB.length >= 4 &&
+        !intersects(a.amounts, b.amounts) &&
+        jaccard(bigramSet(restA), bigramSet(restB)) < 0.3 &&
+        (distinctiveRemainder(restA, brands).length >= 2 ||
+          distinctiveRemainder(restB, brands).length >= 2)
+      ) {
+        return false;
+      }
+    }
+  }
+  if (contained) return true;
+  if (nameSim >= 0.62) return true;
+  if (fullSim >= 0.58) return true;
+  if (nameSim >= 0.4 && fullSim >= 0.5) return true;
+  if (sameClaim && (nameSim >= 0.45 || fullSim >= 0.45)) return true;
+  if (sameClaim && sharedBrand && nameSim >= 0.25) return true;
+  if (sharedBrand && nameSim >= 0.4) return true;
+  return false;
+}
+
+function duplicateScore(a: DealFeatures, b: DealFeatures): number {
+  return jaccard(a.nameBigrams, b.nameBigrams) + jaccard(a.fullBigrams, b.fullBigrams);
+}
+
+// Union-find clustering over the duplicate predicate.
+function clusterDuplicates(features: DealFeatures[]): number[][] {
+  const parent = features.map((_, i) => i);
+  const find = (x: number): number => {
+    let root = x;
+    while (parent[root] !== root) root = parent[root] ?? root;
+    let cur = x;
+    while (parent[cur] !== root) {
+      const next = parent[cur] ?? root;
+      parent[cur] = root;
+      cur = next;
+    }
+    return root;
+  };
+  for (let i = 0; i < features.length; i += 1) {
+    for (let j = i + 1; j < features.length; j += 1) {
+      const a = features[i];
+      const b = features[j];
+      if (!a || !b || !isDuplicateDeal(a, b)) continue;
+      const ri = find(i);
+      const rj = find(j);
+      if (ri !== rj) parent[ri] = rj;
+    }
+  }
+  const groups = new Map<number, number[]>();
+  features.forEach((_, i) => {
+    const root = find(i);
+    const group = groups.get(root);
+    if (group) group.push(i);
+    else groups.set(root, [i]);
+  });
+  return [...groups.values()];
+}
+
+// When code cards merge, keep every code: append the ones the surviving
+// benefit does not already list.
+function mergeBenefitCodes(
+  benefit: string,
+  identities: DealIdentity[],
+  category: string,
+): string {
+  const all = new Set<string>();
+  for (const identity of identities) {
+    for (const code of extractRedeemCodes({ ...identity, category })) {
+      all.add(code);
+    }
+  }
+  const upper = benefit.toUpperCase();
+  const missing = [...all].filter((code) => !upper.includes(code));
+  if (missing.length === 0) return benefit;
+  return `${benefit}；另有兑换码 ${missing.join("、")}`.slice(0, 600);
 }
 
 async function mapLimit<T, R>(
@@ -803,6 +1125,7 @@ interface OfficialTask {
   name: string;
   benefit: string;
   category: string;
+  features: DealFeatures;
   grade: string;
   deadlineMs: number | null;
   sourceUrl: string;
@@ -873,12 +1196,16 @@ async function resolveOfficialLinks(
   onProgress?: (percent: number) => void,
 ): Promise<OfficialResolution> {
   const tasks: OfficialTask[] = [];
-  const findTask = (name: string): OfficialTask | null => {
+  // Cluster by the duplicate predicate, not raw name similarity: distinct
+  // sub-offers on one hub page must not share one verification search or
+  // inherit each other's claim link.
+  const findTask = (features: DealFeatures): OfficialTask | null => {
     let best: OfficialTask | null = null;
-    let bestScore = 0.42;
+    let bestScore = -1;
     for (const task of tasks) {
-      const score = nameSimilarity(name, task.name);
-      if (score >= bestScore) {
+      if (!isDuplicateDeal(features, task.features)) continue;
+      const score = duplicateScore(features, task.features);
+      if (score > bestScore) {
         best = task;
         bestScore = score;
       }
@@ -890,21 +1217,24 @@ async function resolveOfficialLinks(
 
   // Official links already verified on a duplicate card propagate to its
   // duplicates instead of searching again.
-  const verifiedRows = existingRows.filter(
-    (row) => !row.isArchived && validClaimOf(row.claimUrl),
-  );
-  const propagateFromVerified = (
-    name: string,
-    benefit: string,
-  ): string | null => {
+  const verifiedRows = existingRows
+    .filter((row) => !row.isArchived && validClaimOf(row.claimUrl))
+    .map((row) => ({
+      row,
+      features: dealFeatures({
+        name: row.name,
+        benefit: row.benefit,
+        category: row.category,
+        claimUrl: row.claimUrl,
+      }),
+    }));
+  const propagateFromVerified = (features: DealFeatures): string | null => {
     let best: string | null = null;
-    let bestScore = 0.42;
-    for (const row of verifiedRows) {
-      const score = Math.max(
-        nameSimilarity(name, row.name),
-        nameSimilarity(`${name} ${benefit}`, `${row.name} ${row.benefit}`),
-      );
-      if (score >= bestScore && row.claimUrl) {
+    let bestScore = -1;
+    for (const { row, features: rowFeatures } of verifiedRows) {
+      if (!row.claimUrl || !isDuplicateDeal(features, rowFeatures)) continue;
+      const score = duplicateScore(features, rowFeatures);
+      if (score > bestScore) {
         best = row.claimUrl;
         bestScore = score;
       }
@@ -916,7 +1246,13 @@ async function resolveOfficialLinks(
   // duplicates clustered into one search.
   for (const row of existingRows) {
     if (row.isArchived || validClaimOf(row.claimUrl)) continue;
-    const task = findTask(row.name);
+    const features = dealFeatures({
+      name: row.name,
+      benefit: row.benefit,
+      category: row.category,
+      claimUrl: row.claimUrl,
+    });
+    const task = findTask(features);
     if (task) {
       task.existingIds.push(row.id);
       task.sourceUrls.push(row.sourceUrl);
@@ -925,13 +1261,14 @@ async function resolveOfficialLinks(
         name: row.name,
         benefit: row.benefit,
         category: row.category,
+        features,
         grade: row.grade,
         deadlineMs: row.deadlineAt ? row.deadlineAt.getTime() : null,
         sourceUrl: row.sourceUrl,
         sourceUrls: [row.sourceUrl],
         existingIds: [row.id],
         extractedKeys: [],
-        resolvedUrl: propagateFromVerified(row.name, row.benefit),
+        resolvedUrl: propagateFromVerified(features),
       });
     }
   }
@@ -941,13 +1278,19 @@ async function resolveOfficialLinks(
       item.claim_url && allowedUrls.has(item.claim_url)
         ? validClaimOf(item.claim_url)
         : null;
+    const features = dealFeatures({
+      name: item.name,
+      benefit: item.benefit,
+      category: item.category,
+      claimUrl: extractedClaim,
+    });
     if (extractedClaim) {
-      const task = findTask(item.name);
+      const task = findTask(features);
       if (task && !task.resolvedUrl) task.resolvedUrl = extractedClaim;
       continue;
     }
     const key = dedupeKey(item.name, item.benefit);
-    const task = findTask(item.name);
+    const task = findTask(features);
     if (task) {
       task.extractedKeys.push(key);
       task.sourceUrls.push(item.source_url);
@@ -956,13 +1299,14 @@ async function resolveOfficialLinks(
         name: item.name,
         benefit: item.benefit,
         category: item.category,
+        features,
         grade: item.grade,
         deadlineMs: item.deadline_iso ? Date.parse(item.deadline_iso) || null : null,
         sourceUrl: item.source_url,
         sourceUrls: [item.source_url],
         existingIds: [],
         extractedKeys: [key],
-        resolvedUrl: propagateFromVerified(item.name, item.benefit),
+        resolvedUrl: propagateFromVerified(features),
       });
     }
   }
@@ -1322,11 +1666,8 @@ async function saveDeals(
   }
 
   const existing = await db.select().from(schema.deals);
-  const byKey = new Map(existing.map((row) => [row.dedupeKey, row]));
-  const usedPrevIds = new Set<number>();
+  const preExistingIds = new Set(existing.map((row) => row.id));
 
-  const seenKeys = new Set<string>();
-  let added = 0;
   // "内容更新" counts cards whose substance actually changed this round
   // (official-link backfills included), not every card the extractor
   // re-found unchanged.
@@ -1336,15 +1677,112 @@ async function saveDeals(
   ]);
   const newDeals: { id: number; name: string; grade: string }[] = [];
 
+  const extractedClaimOf = (item: ExtractedDeal): string | null =>
+    item.claim_url &&
+    allowedUrls.has(item.claim_url) &&
+    !isNonOfficialUrl(item.claim_url) &&
+    !isArticleLikeUrl(item.claim_url)
+      ? stripTrackingParams(item.claim_url)
+      : null;
+  const claimOf = (item: ExtractedDeal): string | null =>
+    extractedClaimOf(item) ??
+    official.byExtractedKey[dedupeKey(item.name, item.benefit)] ??
+    null;
+
+  // Dedupe within the round first: parallel extraction chunks each emit
+  // their own reworded copy of the same offer, and exact-key dedupe let
+  // every copy through. One keeper per duplicate cluster, inheriting the
+  // cluster's claim link, deadline, and redemption codes.
+  const gradeRankOf = (g: string) => ["S", "A", "B", "C"].indexOf(g);
+  const usable = extracted.filter(
+    (item) =>
+      allowedUrls.has(item.source_url) && dedupeKey(item.name, item.benefit),
+  );
+  const usableFeatures = usable.map((item) =>
+    dealFeatures({
+      name: item.name,
+      benefit: item.benefit,
+      category: item.category,
+      claimUrl: claimOf(item),
+    }),
+  );
+  interface PreparedDeal {
+    item: ExtractedDeal;
+    claimUrl: string | null;
+  }
+  const prepared: PreparedDeal[] = [];
+  for (const group of clusterDuplicates(usableFeatures)) {
+    const members = group
+      .map((i) => usable[i])
+      .filter((item): item is ExtractedDeal => item != null);
+    const keeper = [...members].sort(
+      (a, b) =>
+        Number(claimOf(b) != null) - Number(claimOf(a) != null) ||
+        gradeRankOf(a.grade) - gradeRankOf(b.grade) ||
+        b.benefit.length - a.benefit.length,
+    )[0];
+    if (!keeper) continue;
+    const item: ExtractedDeal = { ...keeper };
+    item.benefit = mergeBenefitCodes(
+      keeper.benefit,
+      members.map((m) => ({
+        name: m.name,
+        benefit: m.benefit,
+        category: m.category,
+        claimUrl: claimOf(m),
+      })),
+      keeper.category,
+    );
+    if (members.some((m) => m.is_permanent)) {
+      item.is_permanent = true;
+      item.deadline_iso = null;
+    } else if (!item.deadline_iso) {
+      item.deadline_iso =
+        members
+          .map((m) => m.deadline_iso)
+          .filter((d): d is string => d != null)
+          .sort()[0] ?? null;
+    }
+    item.conditions =
+      [...members]
+        .map((m) => m.conditions)
+        .filter((c): c is string => c != null)
+        .sort((a, b) => b.length - a.length)[0] ?? item.conditions;
+    item.original_price ??=
+      members.find((m) => m.original_price != null)?.original_price ?? null;
+    item.region_limit ??=
+      members.find((m) => m.region_limit != null)?.region_limit ?? null;
+    const claimUrl =
+      claimOf(keeper) ??
+      members.map((m) => claimOf(m)).find((c) => c != null) ??
+      null;
+    prepared.push({ item, claimUrl });
+  }
+
+  // Match pool: existing cards plus cards inserted this round, so a
+  // second copy of a just-inserted offer updates it instead of adding
+  // another. A card may be matched more than once per round — blocking
+  // re-matches was what turned reworded copies into new cards.
+  interface PoolEntry {
+    row: DealRow;
+    features: DealFeatures;
+  }
+  const pool: PoolEntry[] = existing.map((row) => ({
+    row,
+    features: dealFeatures({
+      name: row.name,
+      benefit: row.benefit,
+      category: row.category,
+      claimUrl: row.claimUrl,
+    }),
+  }));
+
   let processed = 0;
-  onProgress?.(0, extracted.length);
-  for (const item of extracted) {
+  onProgress?.(0, prepared.length);
+  for (const { item, claimUrl: preparedClaim } of prepared) {
     processed += 1;
-    onProgress?.(processed, extracted.length);
-    if (!allowedUrls.has(item.source_url)) continue;
+    onProgress?.(processed, prepared.length);
     const key = dedupeKey(item.name, item.benefit);
-    if (!key || seenKeys.has(key)) continue;
-    seenKeys.add(key);
 
     let deadline: Date | null = null;
     if (!item.is_permanent && item.deadline_iso) {
@@ -1353,42 +1791,30 @@ async function saveDeals(
     }
     if (deadline && deadline.getTime() < now.getTime() - 60 * 60 * 1000) continue;
 
-    // Match the same deal from a previous run even when the extractor
-    // reworded it, so refreshes update cards instead of duplicating them.
-    let prev = byKey.get(key);
-    if (prev && usedPrevIds.has(prev.id)) prev = undefined;
-    if (!prev) {
-      let bestScore = 0.58;
-      for (const row of existing) {
-        // 前瞻兑换码刚从隐藏优惠拆出来：旧卡可能还挂着 hidden_deal，
-        // 允许这两个类别互相匹配，更新时类别随新提取走，不重复建卡。
-        const categoryMatches =
-          row.category === item.category ||
-          ((row.category === "hidden_deal" || row.category === "preview_code") &&
-            (item.category === "hidden_deal" || item.category === "preview_code"));
-        if (usedPrevIds.has(row.id) || !categoryMatches) continue;
-        const score = nameSimilarity(
-          `${item.name} ${item.benefit}`,
-          `${row.name} ${row.benefit}`,
-        );
-        if (score >= bestScore) {
-          prev = row;
-          bestScore = score;
-        }
+    const features = dealFeatures({
+      name: item.name,
+      benefit: item.benefit,
+      category: item.category,
+      claimUrl: preparedClaim,
+    });
+    let prevEntry: PoolEntry | undefined;
+    let bestScore = -1;
+    for (const entry of pool) {
+      const score =
+        entry.row.dedupeKey === key
+          ? 10
+          : isDuplicateDeal(features, entry.features)
+            ? duplicateScore(features, entry.features)
+            : -1;
+      if (score > bestScore) {
+        bestScore = score;
+        prevEntry = entry;
       }
     }
-    if (prev) usedPrevIds.add(prev.id);
+    const prev = prevEntry?.row;
 
-    const extractedClaim =
-      item.claim_url &&
-      allowedUrls.has(item.claim_url) &&
-      !isNonOfficialUrl(item.claim_url) &&
-      !isArticleLikeUrl(item.claim_url)
-        ? stripTrackingParams(item.claim_url)
-        : null;
     const claimUrl =
-      extractedClaim ??
-      official.byExtractedKey[key] ??
+      preparedClaim ??
       (prev?.claimUrl &&
       !isNonOfficialUrl(prev.claimUrl) &&
       !isArticleLikeUrl(prev.claimUrl)
@@ -1416,7 +1842,14 @@ async function saveDeals(
       needRealname: item.need_realname,
       autoRenew: item.auto_renew,
       regionLimit: trimTo(item.region_limit, 120),
-      isArchived: false,
+      // A card the user ignored stays ignored when re-found; a card
+      // archived only because it expired comes back with a new deadline.
+      isArchived:
+        prev != null &&
+        prev.isArchived &&
+        (prev.isPermanent ||
+          prev.deadlineAt == null ||
+          prev.deadlineAt >= now),
       lastSeenAt: now,
       verifiedAt: now,
     };
@@ -1442,6 +1875,15 @@ async function saveDeals(
         prev.isArchived !== fields.isArchived;
       await db.update(schema.deals).set(fields).where(eq(schema.deals.id, prev.id));
       if (changed) updatedIds.add(prev.id);
+      if (prevEntry) {
+        Object.assign(prevEntry.row, fields);
+        prevEntry.features = dealFeatures({
+          name: fields.name,
+          benefit: fields.benefit,
+          category: fields.category,
+          claimUrl: fields.claimUrl,
+        });
+      }
     } else {
       const [inserted] = await db
         .insert(schema.deals)
@@ -1454,9 +1896,25 @@ async function saveDeals(
           firstSeenAt: now,
         })
         .returning({ id: schema.deals.id });
-      added += 1;
       if (inserted) {
         newDeals.push({ id: inserted.id, name: fields.name, grade: fields.grade });
+        pool.push({
+          row: {
+            ...fields,
+            id: inserted.id,
+            dedupeKey: key,
+            isClaimed: false,
+            claimedAt: null,
+            isFavorite: false,
+            firstSeenAt: now,
+          },
+          features: dealFeatures({
+            name: fields.name,
+            benefit: fields.benefit,
+            category: fields.category,
+            claimUrl: fields.claimUrl,
+          }),
+        });
       }
     }
   }
@@ -1479,6 +1937,23 @@ async function saveDeals(
       .where(eq(schema.deals.id, row.id));
   }
 
+  // Safety net: merge any duplicates still in the table (copies from
+  // earlier rounds, or matches the predicate only sees once claim links
+  // land), then report counts against the merged table. A "new" card
+  // that merged into a pre-existing keeper was not new after all.
+  const merged = await mergeDuplicateDeals(ctx);
+  const seenNew = new Set<number>();
+  const finalNewDeals: { id: number; name: string; grade: string }[] = [];
+  for (const deal of newDeals) {
+    const keeperId = merged.idMap.get(deal.id) ?? deal.id;
+    if (preExistingIds.has(keeperId) || seenNew.has(keeperId)) continue;
+    seenNew.add(keeperId);
+    finalNewDeals.push({ ...deal, id: keeperId });
+  }
+  const finalUpdated = new Set(
+    [...updatedIds].map((id) => merged.idMap.get(id) ?? id),
+  );
+
   const all = await db
     .select({
       id: schema.deals.id,
@@ -1486,19 +1961,174 @@ async function saveDeals(
       isArchived: schema.deals.isArchived,
     })
     .from(schema.deals);
-  const gradeRank = (g: string) => ["S", "A", "B", "C"].indexOf(g);
-  newDeals.sort(
-    (a, b) => gradeRank(a.grade) - gradeRank(b.grade) || a.name.localeCompare(b.name),
+  finalNewDeals.sort(
+    (a, b) =>
+      gradeRankOf(a.grade) - gradeRankOf(b.grade) ||
+      a.name.localeCompare(b.name),
   );
   return {
-    added,
-    updated: updatedIds.size,
+    added: finalNewDeals.length,
+    updated: finalUpdated.size,
     archived: expired.length,
     total: all.length,
     officialResolved: official.existingUpdates.length,
     unverified: all.filter((row) => !row.isArchived && !row.claimUrl).length,
-    newDeals: newDeals.map(({ id, name }) => ({ id, name })),
+    newDeals: finalNewDeals.map(({ id, name }) => ({ id, name })),
   };
+}
+
+// Merge duplicate cards already in the table into one keeper per offer,
+// preserving claimed/favorite state, the verified official link, and
+// every redemption code. Runs at the end of every refresh round, on
+// owner page load (so pre-existing duplicates disappear immediately),
+// and via the dedupeDeals action. Returns how many copies were removed
+// and where each removed id landed.
+async function mergeDuplicateDeals(
+  ctx: Ctx,
+): Promise<{ removed: number; idMap: Map<number, number> }> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.deals);
+  const features = rows.map((row) =>
+    dealFeatures({
+      name: row.name,
+      benefit: row.benefit,
+      category: row.category,
+      claimUrl: row.claimUrl,
+    }),
+  );
+  const now = new Date();
+  const gradeRank = (g: string) => ["S", "A", "B", "C"].indexOf(g);
+  const isExpiredRow = (row: DealRow) =>
+    !row.isPermanent && row.deadlineAt != null && row.deadlineAt < now;
+  const validClaim = (row: DealRow) =>
+    row.claimUrl != null &&
+    !isNonOfficialUrl(row.claimUrl) &&
+    !isArticleLikeUrl(row.claimUrl);
+  const triState = (values: (boolean | null)[]): boolean | null =>
+    values.some((v) => v === true)
+      ? true
+      : values.some((v) => v === false)
+        ? false
+        : null;
+
+  const idMap = new Map<number, number>();
+  let removed = 0;
+  for (const group of clusterDuplicates(features)) {
+    if (group.length < 2) continue;
+    const members = group
+      .map((i) => rows[i])
+      .filter((row): row is DealRow => row != null);
+    if (members.length < 2) continue;
+    // A copy the user ignored （归档且未过期） wins over active copies so
+    // the offer stays ignored, unless an active copy is claimed/favorite.
+    const userIgnored = members.filter(
+      (row) => row.isArchived && !isExpiredRow(row),
+    );
+    const activeValued = members.filter(
+      (row) => !row.isArchived && (row.isClaimed || row.isFavorite),
+    );
+    let pool = members;
+    if (userIgnored.length > 0 && activeValued.length === 0) {
+      pool = userIgnored;
+    } else if (members.some((row) => !row.isArchived)) {
+      pool = members.filter((row) => !row.isArchived);
+    }
+    const keeper = [...pool].sort(
+      (a, b) =>
+        Number(b.isClaimed || b.isFavorite) -
+          Number(a.isClaimed || a.isFavorite) ||
+        Number(validClaim(b)) - Number(validClaim(a)) ||
+        gradeRank(a.grade) - gradeRank(b.grade) ||
+        b.benefit.length - a.benefit.length ||
+        a.firstSeenAt.getTime() - b.firstSeenAt.getTime(),
+    )[0];
+    if (!keeper) continue;
+
+    const longestBenefit = [...members].sort(
+      (a, b) => b.benefit.length - a.benefit.length,
+    )[0];
+    const benefit = mergeBenefitCodes(
+      longestBenefit?.benefit ?? keeper.benefit,
+      members.map((row) => ({
+        name: row.name,
+        benefit: row.benefit,
+        category: row.category,
+        claimUrl: row.claimUrl,
+      })),
+      keeper.category,
+    );
+    const claimUrl =
+      [keeper, ...members].find((row) => validClaim(row))?.claimUrl ??
+      keeper.claimUrl;
+    const isPermanent = members.some((row) => row.isPermanent);
+    const deadlines = members
+      .map((row) => row.deadlineAt)
+      .filter((d): d is Date => d != null)
+      .sort((a, b) => a.getTime() - b.getTime());
+    const deadlineAt = isPermanent
+      ? null
+      : (deadlines.find((d) => d >= now) ??
+        deadlines[deadlines.length - 1] ??
+        null);
+    const conditions =
+      [...members]
+        .map((row) => row.conditions)
+        .filter((c): c is string => c != null)
+        .sort((a, b) => b.length - a.length)[0] ?? null;
+    const firstNonNull = <T,>(pick: (row: DealRow) => T | null): T | null => {
+      for (const row of [keeper, ...members]) {
+        const value = pick(row);
+        if (value != null) return value;
+      }
+      return null;
+    };
+    const claimedAts = members
+      .map((row) => row.claimedAt)
+      .filter((d): d is Date => d != null)
+      .sort((a, b) => a.getTime() - b.getTime());
+    const grade = [...members].sort(
+      (a, b) => gradeRank(a.grade) - gradeRank(b.grade),
+    )[0]?.grade;
+
+    for (const row of members) {
+      if (row.id === keeper.id) continue;
+      await db.delete(schema.deals).where(eq(schema.deals.id, row.id));
+      idMap.set(row.id, keeper.id);
+      removed += 1;
+    }
+    await db
+      .update(schema.deals)
+      .set({
+        benefit,
+        grade: grade ?? keeper.grade,
+        originalPrice: firstNonNull((row) => row.originalPrice),
+        conditions,
+        deadlineAt,
+        isPermanent,
+        claimUrl,
+        needCard: triState(members.map((row) => row.needCard)),
+        needRealname: triState(members.map((row) => row.needRealname)),
+        autoRenew: triState(members.map((row) => row.autoRenew)),
+        regionLimit: firstNonNull((row) => row.regionLimit),
+        isClaimed: members.some((row) => row.isClaimed),
+        claimedAt: claimedAts[0] ?? keeper.claimedAt,
+        isFavorite: members.some((row) => row.isFavorite),
+        isArchived:
+          keeper.isArchived ||
+          (!isPermanent && deadlineAt != null && deadlineAt < now),
+        firstSeenAt: new Date(
+          Math.min(...members.map((row) => row.firstSeenAt.getTime())),
+        ),
+        lastSeenAt: new Date(
+          Math.max(...members.map((row) => row.lastSeenAt.getTime())),
+        ),
+        verifiedAt: new Date(
+          Math.max(...members.map((row) => row.verifiedAt.getTime())),
+        ),
+      })
+      .where(eq(schema.deals.id, keeper.id));
+  }
+  return { removed, idMap };
 }
 
 // ---- Live round progress ----
@@ -1642,6 +2272,12 @@ export const Actions = {
       lastRun: lastRunSchema.nullable(),
     }),
     async handler(ctx) {
+      // Owner load merges any duplicate cards left from earlier rounds so
+      // the list is clean immediately, not only after the next search.
+      // No-op once merged; guests stay read-only.
+      if (ctx.viewer?.isOwner === true) {
+        await mergeDuplicateDeals(ctx).catch(() => {});
+      }
       const db = ctx.db<typeof schema>();
       const rows = await db
         .select()
@@ -2111,6 +2747,36 @@ export const Actions = {
         if (!Number.isNaN(parsed.getTime())) deadline = parsed;
       }
       const key = dedupeKey(args.name, args.benefit);
+      // Manual adds dedupe against existing cards too: re-adding the
+      // same offer refreshes its card instead of creating a copy.
+      const existingRows = await db.select().from(schema.deals);
+      const features = dealFeatures({
+        name: args.name,
+        benefit: args.benefit,
+        category: args.category,
+        claimUrl: args.claimUrl,
+      });
+      const duplicate = existingRows.find(
+        (row) =>
+          row.dedupeKey === key ||
+          isDuplicateDeal(
+            features,
+            dealFeatures({
+              name: row.name,
+              benefit: row.benefit,
+              category: row.category,
+              claimUrl: row.claimUrl,
+            }),
+          ),
+      );
+      if (duplicate) {
+        await db
+          .update(schema.deals)
+          .set({ lastSeenAt: now, isArchived: false })
+          .where(eq(schema.deals.id, duplicate.id));
+        ctx.invalidateQueries();
+        return { id: duplicate.id };
+      }
       const [inserted] = await db
         .insert(schema.deals)
         .values({
@@ -2157,6 +2823,21 @@ export const Actions = {
       await db.delete(schema.deals).where(eq(schema.deals.id, args.id));
       ctx.invalidateQueries();
       return { ok: true };
+    },
+  }),
+
+  dedupeDeals: defineAction({
+    description:
+      "合并羊毛情报局里的重复福利卡片：同一福利的多个副本合并成一张（保留已领取/收藏状态、官方入口和全部兑换码），删除多余副本。返回删除的重复卡片数和合并后的总条数。",
+    request: z.object({}),
+    response: z.object({ removed: z.number(), total: z.number() }),
+    async handler(ctx) {
+      assertOwner(ctx, "只有空间主人能合并重复卡片。");
+      const { removed } = await mergeDuplicateDeals(ctx);
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select({ id: schema.deals.id }).from(schema.deals);
+      ctx.invalidateQueries();
+      return { removed, total: rows.length };
     },
   }),
 } satisfies ActionsModule;

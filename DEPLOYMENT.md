@@ -29,7 +29,7 @@
 - actions 接口是一个 POST 端点（请求体 `{ action, args }`，见 `client/src/api.ts` 的客户端约定）；你的后端按 action 名分发到对应 handler 即可。
 - `client/build.mjs` 使用 Muse SDK 的打包配置；自托管时改用 Vite 或 Bun.build + Tailwind 插件，入口仍是 `client/index.html` + `client/src/main.tsx`。注意 `App.tsx` 用了 `@hatch/space-sdk/client` 的 `RefreshStatusLine` / `SafeAreaTopScrim` 和 `@hatch/space-sdk/fields` 宏，自托管时需要用本地小组件 / 手写表单属性替代。
 - 数据库文件（如 `app.db`）里存着你填的搜索 key 和个人记录：放在 web 根目录之外、定期备份、**绝不提交到 Git**。
-- 刷新类接口（`refreshDeals` / `resolveOfficialLinks` / `testSearchConnection`）会消耗搜索与模型额度，必须鉴权；`getRefreshProgress` 是只读的进度查询（页面靠它画进度条），`listDeals` 会带回最近一轮的总结记录。定时任务用系统 cron / systemd timer 携带鉴权调用（示例见 README）。
+- 刷新类接口（`refreshDeals` / `resolveOfficialLinks` / `testSearchConnection`）会消耗搜索与模型额度，必须鉴权；`getRefreshProgress` 是只读的进度查询（页面靠它画进度条），`listDeals` 会带回最近一轮的总结记录。手动合并重复卡片用 `dedupeDeals`（仅主人，不消耗搜索额度）。定时任务用系统 cron / systemd timer 携带鉴权调用（示例见 README）。
 - 建议在反向代理（Nginx / Caddy）后运行并开启 HTTPS；key 只在服务端出现，不要把任何 key 写进前端代码或环境变量示例文件。
 
 ## 环境变量
@@ -39,3 +39,5 @@ Muse Space 方式不需要任何环境变量：搜索 key 在页面设置里填�
 ## 升级
 
 拉取新代码后重新构建即可；数据库结构变更会以新的 `drizzle/NNNN_*.sql` 迁移文件形式提供，构建 / 启动时按序应用，不要手改已应用的迁移。本次同步新增迁移 `0004`（本轮总结 + 搜索进度两张表）、`0005` / `0006`（把已收录的前瞻兑换码卡片迁到独立类别 `preview_code`），已有数据库升级时会自动应用，不丢数据。
+
+2026-12-25 同步：去重系统升级为多信号匹配（兑换码 / 官方领取页 / 品牌词 / 名称相似度），每轮写入前先在轮内聚类去重、再与已有卡片匹配，轮末自动合并表中残留副本，主人打开页面时也会自动清理；新增 `dedupeDeals` action（仅主人，可手动触发合并）。本次升级无数据库结构变更，不需要新迁移。
